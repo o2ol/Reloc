@@ -2,15 +2,22 @@ name: Build IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag / Release 名（如 v1.0.7）。留空则只上传 Artifact，不发 Release"
+        required: false
+        default: ""
   push:
     tags: ['v*']
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
     runs-on: macos-15
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -52,12 +59,36 @@ jobs:
         run: |
           rm -rf build/Payload && mkdir -p build/Payload
           ditto build/DerivedData/Build/Products/Release-iphoneos/Reloc.app build/Payload/Reloc.app
-          (cd build && zip -qr Reloc.ipa Payload)
-          ls -lh build/Reloc.ipa
+          SUFFIX=""; [ -n "$TAG" ] && SUFFIX="-${TAG}"
+          (cd build && zip -qr "Reloc${SUFFIX}.ipa" Payload)
+          echo "IPA=build/Reloc${SUFFIX}.ipa" >> "$GITHUB_ENV"
+          ls -lh build/*.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: Reloc-unsigned-ipa
-          path: build/Reloc.ipa
+          path: ${{ env.IPA }}
           retention-days: 30
+
+      - name: Publish to GitHub Release (only when TAG is set)
+        if: ${{ env.TAG != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # tag 不存在时，在当前 commit 创建（手动触发场景）
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+          # Release 不存在则创建（自动生成变更说明），存在则只上传附件
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$IPA" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --generate-notes \
+              --notes "$(printf '未签名 IPA，自签安装（AltStore / SideStore / Sideloadly / TrollStore）。\n\n构建自 commit %s。' "$GITHUB_SHA")"
+          fi
+          echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
