@@ -1,0 +1,63 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Restore MFi credentials (optional)
+        env:
+          P7B: ${{ secrets.MFI_P7B_B64 }}
+          PK8: ${{ secrets.MFI_PK8_B64 }}
+        run: |
+          if [ -n "$P7B" ] && [ -n "$PK8" ]; then
+            echo "$P7B" | base64 -d > Reloc/Resources/MFi/certificate.p7b
+            echo "$PK8" | base64 -d > Reloc/Resources/MFi/identity.pk8
+            echo "MFi credentials restored."
+          else
+            echo "::warning::MFI_P7B_B64 / MFI_PK8_B64 secrets not set; IPA will build but cannot pass accessory auth."
+          fi
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Reloc.xcodeproj \
+            -scheme Reloc \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            | xcbeautify
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf build/Payload && mkdir -p build/Payload
+          ditto build/DerivedData/Build/Products/Release-iphoneos/Reloc.app build/Payload/Reloc.app
+          (cd build && zip -qr Reloc.ipa Payload)
+          ls -lh build/Reloc.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reloc-unsigned-ipa
+          path: build/Reloc.ipa
+          retention-days: 30
